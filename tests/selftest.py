@@ -741,6 +741,298 @@ def test_early_follower_failure_adoption() -> None:
         check(repo2.exists_at("main", "src/b.js"), "B present")
 
 
+# --------------------------------------------------------------------------- #
+# Scenario 12: crash between the update-ref landing and JSON persistence
+# --------------------------------------------------------------------------- #
+
+
+def _settings_for(d: Path, **overrides):
+    kwargs = dict(
+        repo_path=d / "repo",
+        state_path=d / "state" / "queue-state.json",
+        watch_interval=0.0,
+    )
+    kwargs.update(overrides)
+    return Settings(**kwargs)
+
+
+def _crash_on_persist(queue: MergeQueue) -> None:
+    """Make the next state persistence raise, as a crash after update-ref."""
+    original = queue._persist_locked  # type: ignore[attr-defined]
+
+    def boom() -> None:
+        # Restore first so the *following* request (after the simulated
+        # restart with a fresh instance) can persist normally.
+        queue._persist_locked = original  # type: ignore[attr-defined]
+        raise RuntimeError("simulated crash after main moved, before persist")
+
+    queue._persist_locked = boom  # type: ignore[attr-defined]
+
+
+def test_recover_interrupted_landing_both_entries() -> None:
+    section("T12a restart: both landed before crash -> merged, no retest, re-report ok")
+    d, repo = make_stack("mq-t12a-")
+    sha_a = repo.branch_commit("feature-a", {"src/a.js": "A\n"})
+    sha_b = repo.branch_commit("feature-b", {"src/b.js": "B\n"})
+    settings = _settings_for(d)
+
+    q1 = MergeQueue(settings)
+    q1.enqueue(sha_a)
+    q1.enqueue(sha_b)
+    tasks = q1.ci_tasks()
+    t1, t2 = tasks[0], tasks[1]
+    # Follower green first, then head green -> both land in one transition.
+    q1.submit_report(t2["test_id"], t2["candidate_sha"], "success")
+    _crash_on_persist(q1)
+    try:
+        q1.submit_report(t1["test_id"], t1["candidate_sha"], "success")
+        raise AssertionError("simulated crash should have propagated")
+    except RuntimeError:
+        pass
+
+    # main durably moved to the follower candidate; JSON still says "testing".
+    check(repo.sha() == t2["candidate_sha"], "main already at landed candidate")
+
+    q2 = MergeQueue(settings)  # constructor sync runs recovery
+    snap = q2.snapshot()
+    check(snap["active_count"] == 0, "no active entries left after recovery")
+    check(snap["known_main_sha"] == t2["candidate_sha"],
+          "known_main catches up to actual main")
+    by_id = {e["entry_id"]: e for e in snap["history"]}
+    for tid, task in (("E0001", t1), ("E0002", t2)):
+        entry = by_id[tid]
+        check(entry["status"] == "merged", f"{tid} recorded as merged")
+        check(entry["current_test_id"] == task["test_id"],
+              f"{tid} keeps original test id")
+        check(entry["landed_sha"] == task["candidate_sha"],
+              f"{tid} keeps original candidate SHA in history")
+        check(
+            any(c["test_id"] == task["test_id"] for c in entry["candidates"])
+            and len(entry["candidates"]) == 1,
+            f"{tid} has exactly the original candidate attempt (no retest)",
+        )
+    check(q2.ci_tasks() == [], "no re-test tasks are issued")
+
+    # CI retries the original reports: accepted idempotently, main not moved.
+    for task in (t1, t2):
+        out = q2.submit_report(task["test_id"], task["candidate_sha"], "success")
+        check(out["duplicate"] is True and out["accepted"] is True,
+              f"re-report {task['test_id']} succeeds as duplicate")
+    check(repo.sha() == t2["candidate_sha"], "main unchanged by retried reports")
+
+    # A contradictory red retry against the already-merged entry is refused.
+    try:
+        q2.submit_report(t1["test_id"], t1["candidate_sha"], "failure")
+        raised = False
+    except ConflictError as exc:
+        raised = exc.code == "result_already_recorded"
+    check(raised, "conflicting failure re-report -> result_already_recorded")
+
+
+def test_recover_interrupted_landing_head_only() -> None:
+    section("T12b restart: only head landed; follower keeps id/candidate/report")
+    d, repo = make_stack("mq-t12b-")
+    sha_a = repo.branch_commit("feature-a", {"src/a.js": "A\n"})
+    sha_b = repo.branch_commit("feature-b", {"src/b.js": "B\n"})
+    settings = _settings_for(d)
+
+    # --- variant 1: follower had not reported yet (still testing) ----------
+    q1 = MergeQueue(settings)
+    q1.enqueue(sha_a)
+    q1.enqueue(sha_b)
+    t1, t2 = q1.ci_tasks()
+    _crash_on_persist(q1)
+    try:
+        q1.submit_report(t1["test_id"], t1["candidate_sha"], "success")
+        raise AssertionError("simulated crash should have propagated")
+    except RuntimeError:
+        pass
+    check(repo.sha() == t1["candidate_sha"], "head landed before the crash")
+
+    q2 = MergeQueue(settings)
+    snap = q2.snapshot()
+    check(snap["active_count"] == 1, "follower remains active")
+    follower = snap["entries"][0]
+    check(follower["entry_id"] == "E0002", "the original follower survives")
+    check(follower["current_test_id"] == t2["test_id"],
+          "follower keeps the original test id")
+    check(follower["candidates"][0]["candidate_sha"] == t2["candidate_sha"],
+          "follower keeps the original candidate SHA")
+    head = next(e for e in snap["history"] if e["entry_id"] == "E0001")
+    check(head["status"] == "merged"
+          and head["landed_sha"] == t1["candidate_sha"],
+          "head recorded merged with its original candidate")
+    live = q2.ci_tasks()
+    check(len(live) == 1 and live[0]["test_id"] == t2["test_id"]
+          and live[0]["candidate_sha"] == t2["candidate_sha"],
+          "same (test_id, candidate_sha) pair still offered to CI")
+
+    out = q2.submit_report(t2["test_id"], t2["candidate_sha"], "success")
+    check(any(a.startswith("merged:E0002") for a in out["actions"]),
+          "follower can still go green and land")
+    check(repo.sha() == t2["candidate_sha"], "main reaches the follower candidate")
+
+    # --- variant 2: follower had already reported green (passed_waiting) ---
+    d2, repo2 = make_stack("mq-t12b2-")
+    a2 = repo2.branch_commit("feature-a", {"src/a.js": "A\n"})
+    b2 = repo2.branch_commit("feature-b", {"src/b.js": "B\n"})
+    st2 = _settings_for(d2)
+    q3 = MergeQueue(st2)
+    q3.enqueue(a2)
+    q3.enqueue(b2)
+    u1, u2 = q3.ci_tasks()
+    q3.submit_report(u2["test_id"], u2["candidate_sha"], "success")
+    # Crash window where only the head CAS ran: move main to the head
+    # candidate with the same atomic old-value guard the engine uses, while
+    # the persisted JSON still holds both entries as active.
+    gr2 = GitRepo(d2 / "repo")
+    check(gr2.compare_and_swap_main(u1["candidate_sha"], u1["base_sha"]) is True,
+          "head landing CAS applied directly to simulate the crash point")
+    check(repo2.sha() == u1["candidate_sha"], "only head landed; follower pending")
+
+    q4 = MergeQueue(st2)
+    snap = q4.snapshot()
+    check(snap["active_count"] == 0, "green follower is adopted at restart")
+    by_id = {e["entry_id"]: e for e in snap["history"]}
+    head = by_id["E0001"]
+    follower = by_id["E0002"]
+    check(head["status"] == "merged"
+          and head["landed_sha"] == u1["candidate_sha"]
+          and head["current_test_id"] == u1["test_id"],
+          "head recovered as merged with its original pair")
+    check(follower["status"] == "merged"
+          and follower["landed_sha"] == u2["candidate_sha"]
+          and follower["current_test_id"] == u2["test_id"],
+          "stored green continues landing the ORIGINAL candidate, no new test id")
+    check(len(follower["candidates"]) == 1,
+          "follower never rebuilt: exactly one candidate attempt")
+    check(repo2.sha() == u2["candidate_sha"],
+          "main advanced exactly to the previously tested candidate")
+    out = q4.submit_report(u2["test_id"], u2["candidate_sha"], "success")
+    check(out["duplicate"] is True,
+          "re-report of the adopted original pair stays idempotent")
+    check(repo2.sha() == u2["candidate_sha"], "main unchanged after re-report")
+
+
+def test_restart_without_main_move_retries_original_report() -> None:
+    section("T12c restart before any landing: same baseline reuses original pair")
+    d, repo = make_stack("mq-t12c-")
+    sha_a = repo.branch_commit("feature-a", {"src/a.js": "A\n"})
+    sha_b = repo.branch_commit("feature-b", {"src/b.js": "B\n"})
+    base = repo.sha()
+    settings = _settings_for(d)
+
+    q1 = MergeQueue(settings)
+    q1.enqueue(sha_a)
+    q1.enqueue(sha_b)
+    t1, t2 = q1.ci_tasks()
+    q1.submit_report(t2["test_id"], t2["candidate_sha"], "success")
+    # Process exits here: main was never advanced and the baseline is intact.
+
+    q2 = MergeQueue(settings)
+    tasks = q2.ci_tasks()
+    ids = {t["test_id"] for t in tasks}
+    check(ids == {t1["test_id"], t2["test_id"]},
+          "no new test ids minted when main never moved")
+    check(repo.sha() == base, "main still at the original baseline")
+    out = q2.submit_report(t1["test_id"], t1["candidate_sha"], "success")
+    check(any(a.startswith("merged:E0001") for a in out["actions"])
+          and any(a.startswith("merged:E0002") for a in out["actions"]),
+          "entries become merged only once the real CAS landing succeeds")
+    check(repo.sha() == t2["candidate_sha"],
+          "main reaches the originally tested candidates")
+
+
+def test_external_commit_still_rebuilds_after_crash() -> None:
+    section("T12d unrelated external main move still rebuilds, external commit kept")
+    d, repo = make_stack("mq-t12d-")
+    sha_a = repo.branch_commit("feature-a", {"src/a.js": "A\n"})
+    sha_b = repo.branch_commit("feature-b", {"src/b.js": "B\n"})
+    settings = _settings_for(d)
+
+    q1 = MergeQueue(settings)
+    q1.enqueue(sha_a)
+    q1.enqueue(sha_b)
+    old = {t["test_id"]: t["candidate_sha"] for t in q1.ci_tasks()}
+
+    # External actor lands a commit that is NOT one of the queued candidates.
+    x = repo.external_commit("src/x.js", "X\n", msg="external unrelated advance")
+
+    q2 = MergeQueue(settings)  # restart while main points at the external commit
+    snap = q2.snapshot()
+    check(snap["known_main_sha"] == x, "known main follows the external commit")
+    check(repo.sha() == x, "the external commit is never overwritten")
+    new_tasks = q2.ci_tasks()
+    check(all(t["test_id"] not in old for t in new_tasks),
+          "fresh test ids minted for the rebuilt chain")
+    check(all(t["base_sha"] == x for t in new_tasks[:1]),
+          "rebuilt candidates are based on the external tip X")
+    old_id, old_sha = next(iter(old.items()))
+    try:
+        q2.submit_report(old_id, old_sha, "success")
+        raised = False
+    except ConflictError as exc:
+        raised = exc.code == "stale_candidate"
+    check(raised, "report for the pre-crash pair is stale after rebuild")
+    check(repo.sha() == x, "rebuild alone never moves main")
+
+
+def test_head_only_recovery_with_conflicting_or_red_follower() -> None:
+    section("T12e head-only crash recovery: waiting_head / red follower resolved")
+    from app.gitrepo import GitRepo as _GR
+
+    # Follower was waiting_head (speculative conflict, no candidate of its own).
+    d, repo = make_stack("mq-t12e1-")
+    sha_a = repo.branch_commit(
+        "feature-a", {"src/shared.txt": "alpha\nA-LINE\ngamma\n"}
+    )
+    sha_b = repo.branch_commit(
+        "feature-b", {"src/shared.txt": "alpha\nB-LINE\ngamma\n"}
+    )
+    settings = _settings_for(d)
+    q1 = MergeQueue(settings)
+    q1.enqueue(sha_a)
+    q1.enqueue(sha_b)
+    t1 = q1.ci_tasks()[0]
+    check(q1.snapshot()["entries"][1]["status"] == "waiting_head",
+          "follower starts waiting_head")
+    _GR(d / "repo").compare_and_swap_main(t1["candidate_sha"], t1["base_sha"])
+
+    q2 = MergeQueue(settings)
+    snap = q2.snapshot()
+    by_id = {e["entry_id"]: e for e in snap["entries"] + snap["history"]}
+    check(by_id["E0001"]["status"] == "merged"
+          and by_id["E0001"]["current_test_id"] == t1["test_id"],
+          "head recovered merged with its original pair")
+    check(by_id["E0002"]["status"] == "rejected_conflict",
+          "conflicting follower now rejected against the landed head")
+    check(repo.sha() == t1["candidate_sha"], "main stays at the head candidate")
+
+    # Follower had reported red before the head-only crash.
+    d2, repo2 = make_stack("mq-t12e2-")
+    a2 = repo2.branch_commit("feature-a", {"src/a.js": "A\n"})
+    b2 = repo2.branch_commit("feature-b", {"src/b.js": "B\n"})
+    st2 = _settings_for(d2)
+    q3 = MergeQueue(st2)
+    q3.enqueue(a2)
+    q3.enqueue(b2)
+    u1, u2 = q3.ci_tasks()
+    q3.submit_report(u2["test_id"], u2["candidate_sha"], "failure")
+    _GR(d2 / "repo").compare_and_swap_main(u1["candidate_sha"], u1["base_sha"])
+
+    q4 = MergeQueue(st2)
+    snap = q4.snapshot()
+    by_id = {e["entry_id"]: e for e in snap["entries"] + snap["history"]}
+    check(by_id["E0001"]["status"] == "merged"
+          and by_id["E0001"]["current_test_id"] == u1["test_id"],
+          "head recovered merged; original test id retained")
+    check(by_id["E0002"]["status"] == "rejected_ci",
+          "stored red report adopted after restart -> rejected_ci")
+    check(repo2.sha() == u1["candidate_sha"], "red follower never lands")
+    out = q4.submit_report(u1["test_id"], u1["candidate_sha"], "success")
+    check(out["duplicate"] is True, "original head report remains idempotent")
+
+
 def main() -> int:
     tests = [
         test_happy_path_early_follower_pass,
@@ -754,6 +1046,11 @@ def main() -> int:
         test_cas_baseline_primitive,
         test_missing_repo_health,
         test_early_follower_failure_adoption,
+        test_recover_interrupted_landing_both_entries,
+        test_recover_interrupted_landing_head_only,
+        test_restart_without_main_move_retries_original_report,
+        test_external_commit_still_rebuilds_after_crash,
+        test_head_only_recovery_with_conflicting_or_red_follower,
     ]
     for test in tests:
         try:

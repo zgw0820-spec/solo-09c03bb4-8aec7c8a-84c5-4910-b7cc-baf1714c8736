@@ -96,6 +96,27 @@ Content-Type: application/json
 ### 8. Force external-main detection / candidate rebuild
 POST {{baseUrl}}/sync
 
+### 8b. Interrupted-landing recovery (run after building the crash state):
+###     main already points at the queued candidate(s) but the JSON state was
+###     never updated. Build that state with the same CAS the service uses:
+###       git -C sample-repo update-ref refs/heads/main {{c1}} <base-sha>
+###       git -C sample-repo update-ref refs/heads/main {{c2}} {{c1}}
+###     A restart (or this sync, or the 2s watcher) then recovers the entries
+###     as merged with their ORIGINAL test_id/candidate_sha and no retest.
+POST {{baseUrl}}/sync
+
+### 8c. CI retries the ORIGINAL pair after recovery: 200 with duplicate=true,
+###     main is not advanced again.
+POST {{baseUrl}}/ci/report
+Content-Type: application/json
+
+{
+  "test_id": "{{t1}}",
+  "candidate_sha": "{{c1}}",
+  "result": "success",
+  "note": "CI retry after service restart"
+}
+
 ### 9. Inspect one entry (active or recent history)
 GET {{baseUrl}}/entries/E0001
 

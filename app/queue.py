@@ -11,6 +11,11 @@ Invariants enforced here (all mutations happen under one re-entrant lock):
   main is advanced to the tested candidate iff it still sits on its baseline.
 * External movement of main invalidates every live candidate and rebuilds the
   chain against the new baseline.
+* A crash between the durable ``update-ref`` landing and JSON persistence is
+  recoverable: on the next sync, a main tip that equals a live candidate on a
+  contiguous stacked chain is recognized as the queue's own interrupted
+  landing, recorded as ``merged`` with the original test id/candidate and
+  never re-tested; only a tip outside that chain triggers an external rebuild.
 """
 
 from __future__ import annotations
@@ -228,6 +233,24 @@ class MergeQueue:
             return False
 
         old = self.state.known_main_sha
+
+        # A ref divergence means one of two things:
+        #   1. the queue itself advanced main with update-ref but the process
+        #      died before persisting the new state (an interrupted landing);
+        #   2. an external actor moved main to an unrelated commit.
+        # Only (1) is recoverable in place: when actual main is a prefix of the
+        # live stacked candidate chain, those entries already landed and are
+        # recorded as merged with their original test id / candidate SHA.
+        if self._recover_interrupted_landing_locked(actual, actions):
+            logger.info(
+                "recovered interrupted landing: main %s -> %s already sits on "
+                "the queued candidate chain; landed entries kept their "
+                "original test ids and candidates",
+                old[:12],
+                actual[:12],
+            )
+            return True
+
         logger.warning(
             "main moved externally %s -> %s; rebuilding candidates",
             (old or "?")[:12],
@@ -238,6 +261,104 @@ class MergeQueue:
         )
         self.state.known_main_sha = actual
         actions.append("external_main_detected_rebuilt")
+        return True
+
+    def _recover_interrupted_landing_locked(
+        self, actual_sha: str, actions: list[str]
+    ) -> bool:
+        """Repair a landing that landed on main but was never persisted.
+
+        The landing sequence is a durable ``git update-ref`` followed by JSON
+        persistence. A crash between the two leaves ``main`` pointing at one or
+        more already-landed candidates while the persisted queue state still
+        describes them as active entries.
+
+        Recovery applies only when ``actual_sha`` equals the current candidate
+        of a queued entry *and* every preceding entry forms the expected
+        stacked chain (each candidate's ``base_sha`` is the previous tip,
+        starting at the last persisted ``known_main_sha``). That prefix has
+        demonstrably landed: it is moved to history as ``merged`` keeping the
+        original ``test_id`` and ``candidate_sha``, with no rebuild and no new
+        test id. A surviving follower keeps its candidate and any CI report it
+        already had. Any chain mismatch means the ref moved for an unrelated
+        reason and the caller must invalidate/rebuild instead.
+        """
+        if not self.state.entries:
+            return False
+
+        expected_base = self.state.known_main_sha
+        landed: list[tuple[Entry, Candidate]] = []
+        matched = False
+        for entry in self.state.entries:
+            cand = entry.current_candidate()
+            if cand is None:
+                break
+            # Only green landings move main; anything else means this ref
+            # movement was not produced by the queue's landing path.
+            if cand.state not in (
+                CandidateState.TESTING,
+                CandidateState.SUCCESS,
+            ):
+                return False
+            if cand.base_sha != expected_base:
+                return False
+            landed.append((entry, cand))
+            expected_base = cand.candidate_sha
+            if cand.candidate_sha == actual_sha:
+                matched = True
+                break
+
+        if not matched:
+            return False
+
+        now = self._now()
+        for entry, cand in landed:
+            if cand.state == CandidateState.TESTING:
+                # The green report was consumed by the crashed process and lost
+                # with its in-memory state. Attach a recovered success record
+                # so a CI retry of the original pair stays idempotent; the
+                # original test_id and candidate_sha are untouched.
+                cand.state = CandidateState.SUCCESS
+                cand.report = ReportInfo(
+                    result="success",
+                    note=(
+                        "recovered after restart: main already points at this "
+                        "candidate; original CI result reattached"
+                    ),
+                    reported_at=now,
+                )
+                cand.updated_at = now
+            entry.status = EntryStatus.MERGED
+            entry.landed_sha = cand.candidate_sha
+            entry.current_test_id = cand.test_id
+            entry.reason = (
+                "recovered interrupted landing of tested candidate "
+                f"{cand.test_id} (no retest)"
+            )
+            entry.finished_at = now
+            entry.updated_at = now
+            actions.append(
+                "recovered_merged:"
+                f"{entry.entry_id}:{cand.test_id}:{cand.candidate_sha}"
+            )
+
+        # Move the landed prefix to history, preserving landing order so the
+        # newest landing ends up at history[0].
+        for _ in range(len(landed)):
+            entry = self.state.entries.pop(0)
+            self.state.history.insert(0, entry)
+        self._trim_history_locked()
+
+        self.state.known_main_sha = actual_sha
+        if self.settings.sync_worktree:
+            try:
+                self.git.reset_worktree_to_head()
+            except GitError:  # pragma: no cover - convenience only
+                logger.warning(
+                    "worktree reset after interrupted-landing recovery failed",
+                    exc_info=True,
+                )
+        actions.append("interrupted_landing_recovered")
         return True
 
     # -- candidate construction ------------------------------------------- #
